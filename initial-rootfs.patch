@@ -1,0 +1,101 @@
+--- a/codex-rs/linux-sandbox/src/linux_run_main.rs
++++ b/codex-rs/linux-sandbox/src/linux_run_main.rs
+@@ -681,6 +681,86 @@
+     route_report: Option<(std::os::unix::net::UnixStream, PathBuf)>,
+ }
+ 
++fn initial_rootfs(mountinfo: &[u8]) -> bool {
++    mountinfo.split(|b| *b == b'\n').any(|line| {
++        let mut fields = line.split(|b| *b == b' ');
++        let id = fields.next();
++        let parent = fields.next();
++        id.is_some()
++            && id == parent
++            && fields.nth(2) == Some(b"/".as_slice())
++            && fields.skip_while(|field| *field != b"-").nth(1) == Some(b"rootfs".as_slice())
++    })
++}
++
++// Experimental Linux initial-rootfs compatibility for the short-lived helper.
++// Run once before both the proc preflight and the final Bubblewrap launch.
++fn prepare_initial_rootfs() -> std::io::Result<()> {
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++    use std::os::unix::fs::MetadataExt;
++
++    // Unprivileged callers keep the normal Bubblewrap path.
++    // SAFETY: geteuid has no pointer arguments or preconditions.
++    if unsafe { libc::geteuid() } != 0 {
++        return Ok(());
++    }
++    let Ok(info) = std::fs::read("/proc/self/mountinfo") else {
++        return Ok(());
++    };
++    if !initial_rootfs(&info) {
++        return Ok(());
++    }
++    let cwd = std::env::current_dir()?;
++    let before = std::fs::metadata(".")?;
++    let root = c"/";
++    // Linux UAPI mount flags. The attached clone, including its submounts,
++    // lives only in this helper's namespace. No host staging path is needed.
++    const OPEN_TREE_CLONE: libc::c_uint = 1;
++    const AT_RECURSIVE: libc::c_uint = 0x8000;
++    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
++    // SAFETY: All pathname pointers refer to static NUL-terminated strings.
++    // The syscall returns a fresh descriptor on success, owned exactly once.
++    unsafe {
++        if libc::unshare(libc::CLONE_NEWNS) != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        if libc::mount(
++            std::ptr::null(), root.as_ptr(), std::ptr::null(),
++            libc::MS_PRIVATE | libc::MS_REC, std::ptr::null(),
++        ) != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let fd = libc::syscall(
++            libc::SYS_open_tree, libc::AT_FDCWD, root.as_ptr(),
++            OPEN_TREE_CLONE | AT_RECURSIVE | libc::O_CLOEXEC as libc::c_uint,
++        );
++        if fd < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let tree = OwnedFd::from_raw_fd(fd as libc::c_int);
++        if libc::syscall(
++            libc::SYS_move_mount, tree.as_raw_fd(), c"".as_ptr(),
++            libc::AT_FDCWD, root.as_ptr(), MOVE_MOUNT_F_EMPTY_PATH,
++        ) != 0 || libc::fchdir(tree.as_raw_fd()) != 0 || libc::chroot(c".".as_ptr()) != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++    }
++    std::env::set_current_dir(cwd)?;
++    let after = std::fs::metadata(".")?;
++    if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
++        return Err(std::io::Error::other("working directory changed during rootfs setup"));
++    }
++    Ok(())
++}
++
++#[test]
++fn detect_initial_rootfs_only() {
++    assert!(initial_rootfs(b"1 1 0:2 / / rw - rootfs rootfs rw\n"));
++    assert!(!initial_rootfs(b"25 1 0:2 / / rw - rootfs rootfs rw\n"));
++    assert!(!initial_rootfs(b"1 1 0:2 / / rw - ext4 /dev/test rw\n"));
++    assert!(!initial_rootfs(b"1 1 0:2 / /other rw - rootfs rootfs rw\n"));
++}
++
+ fn run_bwrap_with_proc_fallback(
+     caller_pid: libc::pid_t,
+     sandbox_policy_cwd: &Path,
+@@ -702,6 +782,11 @@
+             std::io::Error::last_os_error()
+         );
+     }
++
++    prepare_initial_rootfs().unwrap_or_else(|err| {
++        eprintln!("Cannot prepare Linux initial rootfs for Bubblewrap: {err}");
++        std::process::exit(1);
++    });
+ 
+     // Select before the preflight, whose synthetic policy omits writable roots.
+     let system_bwrap = initialize_bwrap_launcher(
